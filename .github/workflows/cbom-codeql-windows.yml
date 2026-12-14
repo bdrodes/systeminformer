@@ -8,7 +8,9 @@
 # as a call to an implicit function named `typeof`, with error expressions, and loses the calls through those imports.
 # The extractor option cpp.frontend_options passes one more option to the EDG frontend. The probe step tries candidate
 # options on a C file shaped like scan.c and on a C++ file, and the build uses the first that fixes the C file without
-# changing the C++ one. The release build itself is upstream's analyze-software job (.github/workflows/scan.yml).
+# changing the C++ one. C23's own options (--c23_typeof, --c23, --ms_c23) fix the C probe but make the frontend drop
+# every C++ file (run 49237227422), so GNU's nonstandard `typeof` keyword is tried first. The release build itself is
+# upstream's analyze-software job (.github/workflows/scan.yml).
 name: cbom-codeql-windows
 
 on:
@@ -137,7 +139,7 @@ jobs:
           cl /nologo /c /W0 /EHsc /std:c++latest probe.cpp || exit /b 1
           '@
           Set-Content "$w\src\build.cmd" -Value ($bat -split "`r?`n")
-          $variants = @('', '--c23_typeof', '--ms_c23', '--c23')
+          $variants = @('', '--nonstd_gnu_keywords', '--c23_typeof')
           $res = @{}
           for ($i = 0; $i -lt $variants.Count; $i++) {
             $v = $variants[$i]; $db = "$w\db$i"
@@ -151,13 +153,15 @@ jobs:
             "option '$v':"; $rows | Where-Object { $_.scope -like 'probe*' } | Format-Table -AutoSize | Out-String
           }
           if (-not $res.ContainsKey('')) { throw 'the probe without an option failed' }
+          # C fixed: no error expressions, no calls to an implicit `typeof`, and both calls through imports extracted.
+          function CFixed($c) { [int]$c.errs -eq 0 -and [int]$c.typeofCalls -eq 0 -and [int]$c.pointerCalls -ge 1 -and [int]$c.importCalls -ge 1 }
           $c0 = $res[''] | Where-Object scope -eq 'probe.c'; $p0 = $res[''] | Where-Object scope -eq 'probe.cpp'
-          if ([int]$c0.typeofCalls -eq 0 -and [int]$c0.errs -eq 0) { throw 'without an option the probe already extracts cleanly: it does not reproduce the defect' }
+          if (CFixed $c0) { throw 'without an option the C probe already extracts correctly: it does not reproduce the defect' }
           if ([int]$p0.calls -eq 0) { throw 'the C++ probe extracted no calls without an option' }
           $chosen = $null
           foreach ($v in $variants | Where-Object { $_ -and $res.ContainsKey($_) }) {
             $c = $res[$v] | Where-Object scope -eq 'probe.c'; $p = $res[$v] | Where-Object scope -eq 'probe.cpp'
-            $cOk = [int]$c.errs -eq 0 -and [int]$c.typeofCalls -eq 0 -and [int]$c.pointerCalls -ge 1 -and [int]$c.importCalls -ge 1
+            $cOk = CFixed $c
             $pOk = [int]$p.calls -eq [int]$p0.calls -and [int]$p.errs -eq [int]$p0.errs
             "option '$v': C fixed=$cOk, C++ unchanged=$pOk"
             if ($cOk -and $pOk -and -not $chosen) { $chosen = $v }
