@@ -10,7 +10,7 @@
 # it is accepted for C only: the frontend then drops every C++ file (and GNU's typeof keyword and -Dtypeof=__typeof__
 # don't work in MSVC mode). So the database is built by upstream's release build (its analyze-software job in
 # .github/workflows/scan.yml) traced twice into one database:
-#   1. with --c23_typeof, accepted for C only: every C file is extracted correctly and no C++ file is extracted;
+#   1. with --c23_typeof, accepted for C only: every C file is extracted with `typeof` parsed and no C++ file is extracted;
 #   2. with the C++ files' object files deleted and the build made incremental (CustomBuildTool's /t:Rebuild patched to
 #      /t:Build in this job only; its second run otherwise recompiles almost nothing, run 49273835878), and with
 #      --no_for_init_diff_warning, accepted for C++ only and changing nothing there but a warning: every C++ file is
