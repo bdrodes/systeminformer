@@ -1,0 +1,280 @@
+# Builds a Windows-extracted CodeQL C/C++ database of System Informer whose C frontend accepts C23 `typeof`, for
+# ciso/cbom's real-world databases (#1714). Runs in the fork bdrodes/systeminformer as
+# .github/workflows/cbom-codeql-windows.yml; see tools/realworld_dbs/README.md.
+# Why: System Informer compiles its C code with /std:clatest (Common.User.props) and declares its dynamic imports with
+# C23 `typeof`: `static typeof(&BCryptOpenAlgorithmProvider) BCryptOpenAlgorithmProvider_I` (plugins/OnlineChecks/
+# scan.c) and PH_DEFINE_IMPORT's `typeof(&(Name)) Name##_Import(VOID)` (phlib/apiimport.c). CodeQL 2.27.6's extractor
+# doesn't enable `typeof` for MSVC's /std:clatest, so upstream's own code-scanning database reads each such declaration
+# as a call to an implicit function named `typeof`, with error expressions, and loses the calls through those imports.
+# The extractor option cpp.frontend_options passes options to the EDG frontend. Its option --c23_typeof fixes that, but
+# it is accepted for C only: the frontend then drops every C++ file (and GNU's typeof keyword and -Dtypeof=__typeof__
+# don't work in MSVC mode). So the database is built by upstream's release build (its analyze-software job in
+# .github/workflows/scan.yml) traced twice into one database:
+#   1. with --c23_typeof, accepted for C only: every C file is extracted correctly and no C++ file is extracted;
+#   2. with the C++ files' object files deleted and the build made incremental (CustomBuildTool's /t:Rebuild patched to
+#      /t:Build in this job only; its second run otherwise recompiles almost nothing, run 49273835878), and with
+#      --no_for_init_diff_warning, accepted for C++ only and changing nothing there but a warning: every C++ file is
+#      recompiled and extracted as normal, and a C file MSBuild recompiles anyway (apiimport.c, the setup tool's) is not
+#      extracted again.
+# The probe step checks all of this on a C file shaped like scan.c and apiimport.c and a C++ file, first separately and
+# then as the same two passes into one database. Earlier runs: 49237227422 to 49254818321 (see forks.yml).
+name: cbom-codeql-windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['cbom-build-*']
+    paths: ['.github/workflows/cbom-codeql-windows.yml']
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CODEQL_VERSION: 2.27.6
+  C_OPTION: --c23_typeof
+  CPP_OPTION: --no_for_init_diff_warning
+
+jobs:
+  codeql:
+    runs-on: windows-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # CodeQL CLI 2.27.6, the version ciso/cbom's codespaces and CI run (docs/lanes.yml gh_codeql_version): the
+      # runner's tool cache, or else the codeql-bundle-v2.27.6 release.
+      - name: CodeQL CLI
+        id: cli
+        shell: pwsh
+        run: |
+          $cq = Join-Path $env:RUNNER_TOOL_CACHE "CodeQL\$env:CODEQL_VERSION\x64\codeql\codeql.exe"
+          if (-not (Test-Path $cq)) {
+            curl.exe -sSL -o "$env:RUNNER_TEMP\bundle.tar.gz" "https://github.com/github/codeql-action/releases/download/codeql-bundle-v$env:CODEQL_VERSION/codeql-bundle-win64.tar.gz"
+            tar -xzf "$env:RUNNER_TEMP\bundle.tar.gz" -C $env:RUNNER_TEMP
+            $cq = Join-Path $env:RUNNER_TEMP 'codeql\codeql.exe'
+          }
+          $v = & $cq version --format=terse
+          if ($v -ne $env:CODEQL_VERSION) { throw "CodeQL $v, not $env:CODEQL_VERSION" }
+          "codeql=$cq" >> $env:GITHUB_OUTPUT
+
+      # The check, run on the probe databases and on the final one (ciso/cbom #1714 has its review).
+      - name: Extraction-health query
+        shell: pwsh
+        run: |
+          $q = Join-Path $env:RUNNER_TEMP 'health'; New-Item -ItemType Directory -Force $q | Out-Null
+          Set-Content "$q\qlpack.yml" "name: rwdb/extraction-health`nversion: 0.0.1`ndependencies:`n  codeql/cpp-all: 12.4.2"
+          Set-Content "$q\ExtractionHealth.ql" @'
+          /**
+           * @name Extraction health: error expressions and calls, by scope
+           * @kind table
+           * @id rwdb/extraction-health
+           */
+
+          import cpp
+
+          /** Holds if `f` is a file under the source root that belongs to `scope`. */
+          predicate inScope(File f, string scope) {
+            exists(f.getRelativePath()) and
+            (
+              scope = "all"
+              or
+              scope = f.getExtension() and scope = ["c", "cpp"]
+              or
+              scope = f.getBaseName() and scope = ["scan.c", "apiimport.c", "probe.c", "probe.cpp"]
+            )
+          }
+
+          from string scope, int errs, int calls, int typeofCalls, int pointerCalls, int importCalls
+          where
+            scope = ["all", "c", "cpp", "scan.c", "apiimport.c", "probe.c", "probe.cpp"] and
+            errs = count(ErrorExpr e | inScope(e.getFile(), scope)) and
+            calls = count(Call c | inScope(c.getFile(), scope)) and
+            typeofCalls =
+              count(FunctionCall c |
+                inScope(c.getFile(), scope) and c.getTarget().getName() = ["typeof", "typeof_unqual"]
+              ) and
+            pointerCalls =
+              count(VariableCall c | inScope(c.getFile(), scope) and c.getVariable().getName().matches("%\\_I")) and
+            importCalls =
+              count(FunctionCall c | inScope(c.getFile(), scope) and c.getTarget().getName().matches("%\\_Import"))
+          select scope, errs, calls, typeofCalls, pointerCalls, importCalls
+          '@
+          & '${{ steps.cli.outputs.codeql }}' pack install $q
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Probe the two passes
+        shell: pwsh
+        run: |
+          $cq = '${{ steps.cli.outputs.codeql }}'
+          $w = Join-Path $env:RUNNER_TEMP 'probe'; New-Item -ItemType Directory -Force "$w\src" | Out-Null
+          Set-Content "$w\src\probe.c" @'
+          #include <windows.h>
+          #include <bcrypt.h>
+
+          static typeof(&BCryptOpenAlgorithmProvider) BCryptOpenAlgorithmProvider_I = NULL;
+
+          typeof(&(BCryptCloseAlgorithmProvider)) BCryptCloseAlgorithmProvider_Import(VOID)
+          {
+              return &BCryptCloseAlgorithmProvider;
+          }
+
+          typeof(&(BCryptDestroyHash)) BCryptDestroyHash_Import(VOID)
+          {
+              return (typeof(&(BCryptDestroyHash)))GetProcAddress(GetModuleHandleW(L"bcrypt.dll"), "BCryptDestroyHash");
+          }
+
+          int main(void)
+          {
+              BCRYPT_ALG_HANDLE h = NULL;
+              BCryptOpenAlgorithmProvider_I = BCryptOpenAlgorithmProvider;
+              if (BCryptOpenAlgorithmProvider_I(&h, BCRYPT_SHA256_ALGORITHM, NULL, 0) == 0)
+                  BCryptCloseAlgorithmProvider_Import()(h, 0);
+              if (BCryptDestroyHash_Import())
+                  BCryptDestroyHash_Import()(NULL);
+              return 0;
+          }
+          '@
+          Set-Content "$w\src\probe.cpp" @'
+          #include <windows.h>
+          #include <string>
+
+          static int twice(int x) { return 2 * x; }
+
+          int main()
+          {
+              std::string s = "abc";
+              return twice(static_cast<int>(s.size())) + static_cast<int>(GetTickCount() & 1);
+          }
+          '@
+          $bat = @'
+          @echo off
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VS=%%i"
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+          cl /nologo /c /W0 /std:clatest probe.c || exit /b 1
+          cl /nologo /c /W0 /EHsc /std:c++latest probe.cpp || exit /b 1
+          '@
+          Set-Content "$w\src\build.cmd" -Value ($bat -split "`r?`n")
+          function Health($db) {
+            & $cq query run --database $db --output "$db.bqrs" "$env:RUNNER_TEMP\health\ExtractionHealth.ql" | Out-Null
+            & $cq bqrs decode --format=csv "$db.bqrs" --output "$db.csv"
+            $rows = Import-Csv "$db.csv"
+            Write-Host "$(Split-Path $db -Leaf):"; Write-Host ($rows | Where-Object { $_.scope -like 'probe*' } | Format-Table -AutoSize | Out-String)
+            @{ c = $rows | Where-Object scope -eq 'probe.c'; cpp = $rows | Where-Object scope -eq 'probe.cpp' }
+          }
+          function Create($name, [string[]]$opts) {
+            $a = @('database', 'create', "$w\$name", '--language=cpp', '--source-root', "$w\src", '--command', 'cmd /c build.cmd', '--overwrite')
+            foreach ($o in $opts) { $a += @('--extractor-option', "cpp.frontend_options=$o") }
+            & $cq @a | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "${name}: database create failed ($LASTEXITCODE)" }
+            Health "$w\$name"
+          }
+          # C fixed: no error expressions, no calls to an implicit `typeof` (in a declaration or a cast), and the call
+          # through the `_I` pointer and the three calls to `_Import` functions extracted.
+          function CFixed($c) { [int]$c.errs -eq 0 -and [int]$c.typeofCalls -eq 0 -and [int]$c.pointerCalls -ge 1 -and [int]$c.importCalls -ge 3 }
+          function Same($a, $b) { [int]$a.calls -eq [int]$b.calls -and [int]$a.errs -eq [int]$b.errs }
+          $none = Create 'none' @()
+          if (CFixed $none.c) { throw 'without an option the C probe already extracts correctly: it does not reproduce the defect' }
+          if ([int]$none.cpp.calls -eq 0) { throw 'the C++ probe extracted no calls without an option' }
+          $c = Create 'c-option' @($env:C_OPTION)
+          if (-not (CFixed $c.c)) { throw "$env:C_OPTION does not fix the C probe" }
+          if ([int]$c.cpp.calls -ne 0) { throw "$env:C_OPTION no longer drops the C++ probe: one pass would do" }
+          $p = Create 'cpp-option' @($env:CPP_OPTION)
+          if ([int]$p.c.calls -ne 0) { throw "$env:CPP_OPTION does not drop the C probe" }
+          if (-not (Same $p.cpp $none.cpp)) { throw "$env:CPP_OPTION changes the C++ probe" }
+          # The two passes into one database, as the build does them.
+          $db = "$w\two-pass"
+          & $cq database init $db --language=cpp --source-root "$w\src" | Out-Null; if ($LASTEXITCODE -ne 0) { throw 'two-pass probe: init failed' }
+          & $cq database trace-command $db --extractor-option "cpp.frontend_options=$env:C_OPTION" --working-dir "$w\src" -- cmd /c build.cmd | Out-Null; if ($LASTEXITCODE -ne 0) { throw 'two-pass probe: pass 1 failed' }
+          & $cq database trace-command $db --extractor-option "cpp.frontend_options=$env:CPP_OPTION" --working-dir "$w\src" -- cmd /c build.cmd | Out-Null; if ($LASTEXITCODE -ne 0) { throw 'two-pass probe: pass 2 failed' }
+          & $cq database finalize $db | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "two-pass probe: finalize failed ($LASTEXITCODE)" }
+          $two = Health $db
+          if (-not (CFixed $two.c) -or -not (Same $two.c $c.c)) { throw 'the two passes change the C probe' }
+          if (-not (Same $two.cpp $none.cpp)) { throw 'the two passes change the C++ probe' }
+          'probe passed: pass 1 extracts the C file correctly and no C++ file; pass 2 extracts the C++ file as normal and no C file'
+
+      - name: NuGet restore
+        shell: cmd
+        run: nuget restore .\packages.config -PackagesDirectory .\packages\
+
+      # For pass 2: CustomBuildTool rebuilds every solution (/t:Rebuild); /t:Build makes its second run recompile the
+      # C++ files whose object files are deleted. On a fresh checkout pass 1 still compiles everything.
+      - name: Make CustomBuildTool's MSBuild incremental
+        shell: pwsh
+        run: |
+          $f = 'tools\CustomBuildTool\Build.cs'; $s = Get-Content $f -Raw
+          $n = ([regex]::Matches($s, '/t:Rebuild ')).Count
+          if ($n -ne 1) { throw "expected one '/t:Rebuild ' in $f, found $n" }
+          Set-Content $f $s.Replace('/t:Rebuild ', '/t:Build ') -NoNewline
+
+      # Not traced, as in upstream's scan.yml: the build tools and the third-party libraries.
+      - name: Build tools
+        shell: cmd
+        run: build\build_init.cmd
+
+      - name: Pass 1, the C files
+        shell: pwsh
+        run: |
+          $cq = '${{ steps.cli.outputs.codeql }}'; $db = Join-Path $env:RUNNER_TEMP 'codeql_databases\cpp'
+          New-Item -ItemType Directory -Force (Split-Path $db) | Out-Null
+          & $cq database init $db --language=cpp --source-root .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $cq database trace-command $db --extractor-option "cpp.frontend_options=$env:C_OPTION" -- cmd /c build\build_release.cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Delete the C++ object files
+        shell: pwsh
+        run: |
+          $skip = '\\(packages|\.git|tools\\thirdparty|tools\\CustomBuildTool)\\'
+          $src = Get-ChildItem -Recurse -File -Include *.c, *.cpp | Where-Object { $_.FullName -notmatch $skip }
+          $cpp = $src | Where-Object Extension -eq '.cpp' | ForEach-Object BaseName | Sort-Object -Unique
+          $c = $src | Where-Object Extension -eq '.c' | ForEach-Object BaseName | Sort-Object -Unique
+          $clash = $cpp | Where-Object { $c -contains $_ }
+          if ($clash) { throw "C and C++ sources share base names, so their objects can't be told apart: $($clash -join ', ')" }
+          $objs = Get-ChildItem -Recurse -File -Filter *.obj | Where-Object { $_.FullName -notmatch $skip -and $cpp -contains $_.BaseName }
+          if (-not $objs) { throw 'no C++ object files found' }
+          "deleting $($objs.Count) object files of $($cpp.Count) C++ sources: $($cpp -join ', ')"
+          $objs | Remove-Item
+
+      - name: Pass 2, the C++ files
+        shell: pwsh
+        run: |
+          $cq = '${{ steps.cli.outputs.codeql }}'; $db = Join-Path $env:RUNNER_TEMP 'codeql_databases\cpp'
+          $log = Join-Path $env:RUNNER_TEMP 'pass2.log'
+          & $cq database trace-command $db --extractor-option "cpp.frontend_options=$env:CPP_OPTION" -- cmd /c build\build_release.cmd 2>&1 | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # cl echoes each file it compiles; trace-command prefixes build output with "[time] [build-stdout]".
+          $compiled = Select-String -Path $log -Pattern '\[build-stdout\]\s+([\w.+-]+\.(c|cpp|cc|cxx))\s*$' | ForEach-Object { $_.Matches[0].Groups[1].Value }
+          "pass 2 compiled $(@($compiled | Where-Object { $_ -notmatch '\.c$' }).Count) C++ and $(@($compiled | Where-Object { $_ -match '\.c$' }).Count) C files (C files are not extracted in this pass)"
+          if (-not ($compiled | Where-Object { $_ -notmatch '\.c$' })) { throw 'pass 2 compiled no C++ file' }
+          & $cq database finalize $db
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Extraction health of the database
+        shell: pwsh
+        run: |
+          $cq = '${{ steps.cli.outputs.codeql }}'; $db = Join-Path $env:RUNNER_TEMP 'codeql_databases\cpp'
+          & $cq query run --database $db --output "$env:RUNNER_TEMP\health.bqrs" "$env:RUNNER_TEMP\health\ExtractionHealth.ql" | Out-Null
+          & $cq bqrs decode --format=csv "$env:RUNNER_TEMP\health.bqrs" --output "$env:RUNNER_TEMP\health.csv"
+          Import-Csv "$env:RUNNER_TEMP\health.csv" | Format-Table -AutoSize | Out-String
+
+      # Kept even when the check below fails, to diagnose it.
+      - name: Keep the database as an artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: codeql-db-cpp
+          path: |
+            ${{ runner.temp }}/codeql_databases/cpp
+            !${{ runner.temp }}/codeql_databases/cpp/log
+          retention-days: 14
+
+      - name: Check the database
+        shell: pwsh
+        run: |
+          $h = Import-Csv "$env:RUNNER_TEMP\health.csv"
+          $all = $h | Where-Object scope -eq 'all'; $cpp = $h | Where-Object scope -eq 'cpp'
+          if ([int]$all.typeofCalls -ne 0) { throw "the database still has $($all.typeofCalls) calls to an implicit typeof" }
+          if ([int]$cpp.calls -eq 0) { throw 'the database has no calls in C++ files' }
