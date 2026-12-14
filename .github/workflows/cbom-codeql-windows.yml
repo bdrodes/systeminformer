@@ -139,7 +139,7 @@ jobs:
           cl /nologo /c /W0 /EHsc /std:c++latest probe.cpp || exit /b 1
           '@
           Set-Content "$w\src\build.cmd" -Value ($bat -split "`r?`n")
-          $variants = @('', '--nonstd_gnu_keywords', '--c23_typeof')
+          $variants = @('', '-Dtypeof=__typeof__', '--c23_typeof')
           $res = @{}
           for ($i = 0; $i -lt $variants.Count; $i++) {
             $v = $variants[$i]; $db = "$w\db$i"
