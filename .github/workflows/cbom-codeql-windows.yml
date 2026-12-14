@@ -1,0 +1,202 @@
+# Builds a Windows-extracted CodeQL C/C++ database of System Informer whose C frontend accepts C23 `typeof`, for
+# ciso/cbom's real-world databases (#1714). Runs in the fork bdrodes/systeminformer as
+# .github/workflows/cbom-codeql-windows.yml; see tools/realworld_dbs/README.md.
+# Why: System Informer compiles its C code with /std:clatest (Common.User.props) and declares its dynamic imports with
+# C23 `typeof`: `static typeof(&BCryptOpenAlgorithmProvider) BCryptOpenAlgorithmProvider_I` (plugins/OnlineChecks/
+# scan.c) and PH_DEFINE_IMPORT's `typeof(&(Name)) Name##_Import(VOID)` (phlib/apiimport.c). CodeQL 2.27.6's extractor
+# doesn't enable `typeof` for MSVC's /std:clatest, so upstream's own code-scanning database reads each such declaration
+# as a call to an implicit function named `typeof`, with error expressions, and loses the calls through those imports.
+# The extractor option cpp.frontend_options passes one more option to the EDG frontend. The probe step tries candidate
+# options on a C file shaped like scan.c and on a C++ file, and the build uses the first that fixes the C file without
+# changing the C++ one. The release build itself is upstream's analyze-software job (.github/workflows/scan.yml).
+name: cbom-codeql-windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['cbom-build-*']
+    paths: ['.github/workflows/cbom-codeql-windows.yml']
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CODEQL_VERSION: 2.27.6
+
+jobs:
+  codeql:
+    runs-on: windows-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # CodeQL CLI 2.27.6, the version ciso/cbom's codespaces and CI run (docs/lanes.yml gh_codeql_version): the
+      # runner's tool cache, or else the codeql-bundle-v2.27.6 release.
+      - name: CodeQL CLI
+        id: cli
+        shell: pwsh
+        run: |
+          $cq = Join-Path $env:RUNNER_TOOL_CACHE "CodeQL\$env:CODEQL_VERSION\x64\codeql\codeql.exe"
+          if (-not (Test-Path $cq)) {
+            curl.exe -sSL -o "$env:RUNNER_TEMP\bundle.tar.gz" "https://github.com/github/codeql-action/releases/download/codeql-bundle-v$env:CODEQL_VERSION/codeql-bundle-win64.tar.gz"
+            tar -xzf "$env:RUNNER_TEMP\bundle.tar.gz" -C $env:RUNNER_TEMP
+            $cq = Join-Path $env:RUNNER_TEMP 'codeql\codeql.exe'
+          }
+          $v = & $cq version --format=terse
+          if ($v -ne $env:CODEQL_VERSION) { throw "CodeQL $v, not $env:CODEQL_VERSION" }
+          "codeql=$cq" >> $env:GITHUB_OUTPUT
+
+      # The check, run on the probe databases and on the final one (ciso/cbom #1714 has its review).
+      - name: Extraction-health query
+        shell: pwsh
+        run: |
+          $q = Join-Path $env:RUNNER_TEMP 'health'; New-Item -ItemType Directory -Force $q | Out-Null
+          Set-Content "$q\qlpack.yml" "name: rwdb/extraction-health`nversion: 0.0.1`ndependencies:`n  codeql/cpp-all: 12.4.2"
+          Set-Content "$q\ExtractionHealth.ql" @'
+          /**
+           * @name Extraction health: error expressions and calls, by scope
+           * @kind table
+           * @id rwdb/extraction-health
+           */
+
+          import cpp
+
+          /** Holds if `f` is a file under the source root that belongs to `scope`. */
+          predicate inScope(File f, string scope) {
+            exists(f.getRelativePath()) and
+            (
+              scope = "all"
+              or
+              scope = f.getBaseName() and scope = ["scan.c", "apiimport.c", "probe.c", "probe.cpp"]
+            )
+          }
+
+          from string scope, int errs, int calls, int typeofCalls, int pointerCalls, int importCalls
+          where
+            scope = ["all", "scan.c", "apiimport.c", "probe.c", "probe.cpp"] and
+            errs = count(ErrorExpr e | inScope(e.getFile(), scope)) and
+            calls = count(Call c | inScope(c.getFile(), scope)) and
+            typeofCalls =
+              count(FunctionCall c |
+                inScope(c.getFile(), scope) and c.getTarget().getName() = ["typeof", "typeof_unqual"]
+              ) and
+            pointerCalls =
+              count(VariableCall c | inScope(c.getFile(), scope) and c.getVariable().getName().matches("%\\_I")) and
+            importCalls =
+              count(FunctionCall c | inScope(c.getFile(), scope) and c.getTarget().getName().matches("%\\_Import"))
+          select scope, errs, calls, typeofCalls, pointerCalls, importCalls
+          '@
+          & '${{ steps.cli.outputs.codeql }}' pack install $q
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Probe the frontend option
+        shell: pwsh
+        run: |
+          $cq = '${{ steps.cli.outputs.codeql }}'
+          $w = Join-Path $env:RUNNER_TEMP 'probe'; New-Item -ItemType Directory -Force "$w\src" | Out-Null
+          Set-Content "$w\src\probe.c" @'
+          #include <windows.h>
+          #include <bcrypt.h>
+
+          static typeof(&BCryptOpenAlgorithmProvider) BCryptOpenAlgorithmProvider_I = NULL;
+
+          typeof(&(BCryptCloseAlgorithmProvider)) BCryptCloseAlgorithmProvider_Import(VOID)
+          {
+              return &BCryptCloseAlgorithmProvider;
+          }
+
+          int main(void)
+          {
+              BCRYPT_ALG_HANDLE h = NULL;
+              BCryptOpenAlgorithmProvider_I = BCryptOpenAlgorithmProvider;
+              if (BCryptOpenAlgorithmProvider_I(&h, BCRYPT_SHA256_ALGORITHM, NULL, 0) == 0)
+                  BCryptCloseAlgorithmProvider_Import()(h, 0);
+              return 0;
+          }
+          '@
+          Set-Content "$w\src\probe.cpp" @'
+          #include <windows.h>
+          #include <string>
+
+          static int twice(int x) { return 2 * x; }
+
+          int main()
+          {
+              std::string s = "abc";
+              return twice(static_cast<int>(s.size())) + static_cast<int>(GetTickCount() & 1);
+          }
+          '@
+          $bat = @'
+          @echo off
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VS=%%i"
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+          cl /nologo /c /W0 /std:clatest probe.c || exit /b 1
+          cl /nologo /c /W0 /EHsc /std:c++latest probe.cpp || exit /b 1
+          '@
+          Set-Content "$w\src\build.cmd" -Value ($bat -split "`r?`n")
+          $variants = @('', '--c23_typeof', '--ms_c23', '--c23')
+          $res = @{}
+          for ($i = 0; $i -lt $variants.Count; $i++) {
+            $v = $variants[$i]; $db = "$w\db$i"
+            $a = @('database', 'create', $db, '--language=cpp', '--source-root', "$w\src", '--command', 'cmd /c build.cmd', '--overwrite')
+            if ($v) { $a += @('--extractor-option', "cpp.frontend_options=$v") }
+            & $cq @a | Out-Null
+            if ($LASTEXITCODE -ne 0) { "option '$v': database create failed ($LASTEXITCODE)"; continue }
+            & $cq query run --database $db --output "$db.bqrs" "$env:RUNNER_TEMP\health\ExtractionHealth.ql" | Out-Null
+            & $cq bqrs decode --format=csv "$db.bqrs" --output "$db.csv"
+            $rows = Import-Csv "$db.csv"; $res[$v] = $rows
+            "option '$v':"; $rows | Where-Object { $_.scope -like 'probe*' } | Format-Table -AutoSize | Out-String
+          }
+          if (-not $res.ContainsKey('')) { throw 'the probe without an option failed' }
+          $c0 = $res[''] | Where-Object scope -eq 'probe.c'; $p0 = $res[''] | Where-Object scope -eq 'probe.cpp'
+          if ([int]$c0.typeofCalls -eq 0 -and [int]$c0.errs -eq 0) { throw 'without an option the probe already extracts cleanly: it does not reproduce the defect' }
+          if ([int]$p0.calls -eq 0) { throw 'the C++ probe extracted no calls without an option' }
+          $chosen = $null
+          foreach ($v in $variants | Where-Object { $_ -and $res.ContainsKey($_) }) {
+            $c = $res[$v] | Where-Object scope -eq 'probe.c'; $p = $res[$v] | Where-Object scope -eq 'probe.cpp'
+            $cOk = [int]$c.errs -eq 0 -and [int]$c.typeofCalls -eq 0 -and [int]$c.pointerCalls -ge 1 -and [int]$c.importCalls -ge 1
+            $pOk = [int]$p.calls -eq [int]$p0.calls -and [int]$p.errs -eq [int]$p0.errs
+            "option '$v': C fixed=$cOk, C++ unchanged=$pOk"
+            if ($cOk -and $pOk -and -not $chosen) { $chosen = $v }
+          }
+          if (-not $chosen) { throw 'no candidate option fixes the C probe without changing the C++ one' }
+          "chosen frontend option: $chosen"
+          "FRONTEND_OPTION=$chosen" >> $env:GITHUB_ENV
+
+      - name: NuGet restore
+        shell: cmd
+        run: nuget restore .\packages.config -PackagesDirectory .\packages\
+
+      # Not traced, as in upstream's scan.yml: the build tools and the third-party libraries.
+      - name: Build tools
+        shell: cmd
+        run: build\build_init.cmd
+
+      - name: Traced release build
+        shell: pwsh
+        run: |
+          $db = Join-Path $env:RUNNER_TEMP 'codeql_databases\cpp'; New-Item -ItemType Directory -Force (Split-Path $db) | Out-Null
+          & '${{ steps.cli.outputs.codeql }}' database create $db --language=cpp --source-root . `
+            --extractor-option "cpp.frontend_options=$env:FRONTEND_OPTION" --command 'cmd /c build\build_release.cmd'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Extraction health of the database
+        shell: pwsh
+        run: |
+          $cq = '${{ steps.cli.outputs.codeql }}'; $db = Join-Path $env:RUNNER_TEMP 'codeql_databases\cpp'
+          & $cq query run --database $db --output "$env:RUNNER_TEMP\health.bqrs" "$env:RUNNER_TEMP\health\ExtractionHealth.ql" | Out-Null
+          & $cq bqrs decode --format=csv "$env:RUNNER_TEMP\health.bqrs" --output "$env:RUNNER_TEMP\health.csv"
+          Import-Csv "$env:RUNNER_TEMP\health.csv" | Format-Table -AutoSize | Out-String
+          "frontend option: $env:FRONTEND_OPTION"
+
+      - name: Keep the database as an artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: codeql-db-cpp
+          path: |
+            ${{ runner.temp }}/codeql_databases/cpp
+            !${{ runner.temp }}/codeql_databases/cpp/log
+          retention-days: 14
